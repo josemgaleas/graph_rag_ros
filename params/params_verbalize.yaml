@@ -1,0 +1,29 @@
+# Explaining one diagnosed episode (see examples/case_verbalisation.yaml and README,
+# "Verbalising a case"). Load a case folder, then ask:
+#   ros2 service call /retrieve_documents llm_interactions_msgs/srv/RetrieveDocuments \
+#     "{query: 'Why did you lose the bottle?', refine_rag: true, filters: '{\"_explain\": {\"audience\": \"expert\"}}'}"
+graph_rag_node:
+  ros__parameters:
+    top_k: 8
+    chroma_directory: "./chroma_db_case"     # one case per database; load_case replaces the case
+    refinement_model: "qwen3:8b"
+    config_file: ""                          # <- path to examples/case_verbalisation.yaml
+    rosout_source: ""                        # no /rosout: the input is the recording of the case
+    explanation_mode: "verbalize"
+    query_collections: ["recording", "hypotheses"]
+    graphdb:
+      enabled: false
+
+    case_directory: ""                       # e.g. data/case_1 (store_document with source 'case' loads another)
+    case_window_s: 2.0                       # the recording is indexed in windows of this many seconds
+    audience: "user"                         # user | expert
+    interaction: "single"                    # single | follow_up (pass "session" in "_explain")
+    hypothesis_levels: [""]                  # [] = every hypothesis (the default); an ablation: ["N1","N3"]
+    hypothesis_detail: 3                     # 1 state | 2 + deciding check | 3 + simulation parameters
+    use_hypothesis_graphs: false             # text vs graph format of each hypothesis
+    evidence_mode: "all"                     # all (the whole recording is read) | retrieve (only the top_k windows)
+
+    temperature: 0.0
+    num_ctx: 32768                           # with evidence_mode "all" the prompt is ~14-16k tokens: it must fit
+    seed: 0                                  # -1 = no fixed seed
+    provenance_path: "./explanations.jsonl"  # context + prompt + answer of every call

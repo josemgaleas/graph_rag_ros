@@ -4,3 +4,5 @@ __pycache__/
 chroma_db/
 *_hypothesis_graphs/
 robot_graphrag.html
+explanations.jsonl
+chroma_db_case/

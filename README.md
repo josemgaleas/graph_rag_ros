@@ -17,6 +17,7 @@ This package is **self-contained** (it does not depend on any other RAG package;
 - **Reasoned Ontology Layer (optional)**: When enabled, enriches retrieval with reasoned SOMA/OCRA facts from a GraphDB triplestore holding the pruned domain ontology (`MO_pruned.owl`) — SPARQL with OWL/RDFS+ inference. Degrades transparently to NetworkX-only if GraphDB is unavailable
 - **Automatic Log Ingestion**: Subscribes to `/rosout` and indexes the logs emitted from the functions listed in `functions_filter` (empty list = all logs) with rich metadata
 - **Generic Sources**: ROS logs, reference databases and verified hypotheses (with a state) live in separate collections with a role each; not tied to ROS (see *Sources, roles and hypothesis states*)
+- **Case Verbalisation**: explains an episode whose cause is unknown from its verified hypotheses, at a chosen detail, for an audience (user/expert) and interaction (single turn / conversation), with per-answer provenance (see *Verbalising a case*)
 - **Event Explanation**: Explains why any event happened (failures and normal decisions), using the downstream dependencies and the upstream trigger chain (`include_ancestors`, `ancestor_depth`) of each retrieved node
 - **ROS 2 Service Interface**: `retrieve_documents` and `store_document` services
 - **Graph Visualization**: Exports an interactive PyVis HTML graph on node shutdown
@@ -325,6 +326,94 @@ Yes: use `params/params_ros_only.yaml`. It sets the default sources (ROS logs on
 
 ```bash
 ros2 launch graph_rag_ros default.launch.py params_file:=$(ros2 pkg prefix graph_rag_ros)/share/graph_rag_ros/params/params_ros_only.yaml
+```
+
+## Verbalising a case (explaining without knowing the cause)
+
+For an episode whose cause the system could not perceive, a diagnosis leaves several hypotheses, each with a **state** (discarded by the recorded data, accepted by simulation, simulated without enough support, not simulable...). `explanation_mode: "verbalize"` turns them into an explanation that says only what the diagnosis established: the cause if one was accepted, otherwise that it cannot be determined, what was ruled out and what remains open. Logic in `graph_rag_ros/explanation.py` (pure Python, testable without LangChain or ROS); example config `examples/case_verbalisation.yaml`, parameters `params/params_verbalize.yaml`.
+
+**The explanation always starts from the whole outcome of the diagnosis**: every hypothesis of the case, in every state, is read. What you choose is **how much is said about each one** (`detail`) and for whom.
+
+**A case** is a folder (names configurable with a `layout`; defaults below, Spanish equivalents also accepted): `hypotheses_detail_{1,2,3}.json` (the same hypotheses with more detail), `conclusion.json` and `evidence/recording.txt`. `load_case(folder)` replaces the previous case (hypothesis ids repeat from case to case) and keeps the **conclusion apart**: it is the expected answer, used only to evaluate (`ExplanationRecord.case_decision`), never part of the prompt. The recording is indexed in time windows (`case_window_s`), in an evidence source with `graph: none`.
+
+| You choose | Parameter / argument | Values |
+|---|---|---|
+| How much of each hypothesis | `detail` | `1` its **state** (what happened to it) · `2` + the **check** that decided it (and its probability) · `3` + the **parameters** of the simulated cause |
+| What is read | `collections` | with the hypothesis source: **all** the hypotheses (the default). Without it (recording only): no hypotheses |
+| Format | `use_hypothesis_graphs` | text only / + the graph of each hypothesis |
+| For whom | `audience` | `user` (plain words, first person, headline first: the accepted cause or "I can't confirm what caused it", then at most one sentence "I could rule out A, but not C"; no ids, times or numbers; ≤45 words) · `expert` (identifiers, checks with values, parameters, ~260 words); override or add in `audiences:` |
+| Interaction | `interaction` | `single` (one complete answer) · `follow_up` (a `session`: earlier turns go in the prompt; answers only what is asked, without repeating) |
+| Reproducibility | `temperature`, `num_ctx`, `seed`, `num_predict` | fixed (node defaults 0 / 16384 / 0 / none; `params_verbalize.yaml` uses 0 / 32768 / 0; `num_predict` caps a runaway generation) |
+| Restricting the hypotheses (an ablation) | `levels` | `N1` discarded by the recorded data · `N2` simulated without support, or not simulable · `N3` accepted · `N4` the most probable by `probability` (a selection, can be false). Default: all |
+
+The hypotheses are **rendered whole** (not retrieved by similarity), so none is lost to `top_k`; only the recording and the reference (ontology) sources are retrieved, and that retrieval returns at most seven fragments (Chroma k=3 + BM25 k=4), `top_k` only trims it. Order: supported, open, then refuted. A state's class comes from its `level` key in `hypothesis_states`. One prompt policy for every detail and audience (name a cause only if accepted; say what was discarded and what stays open; "cannot be determined" otherwise; a probability on a non-accepted hypothesis is not evidence); the audience only changes wording and length. At detail 1 the expert is told not to supply checks or values the context does not contain.
+
+```python
+rag.load_case("data/case_2")                       # or load_case(folder, layout={"detail": "h_{n}.json"})
+rec = rag.explain("Why did you lose the bottle?", audience="expert",
+                  detail=3, provenance_path="explanations.jsonl")
+print(rec.answer)            # rec.context / rec.prompt / rec.hypothesis_ids: what it read
+rag.explain("And the camera?", audience="user", interaction="follow_up", session="s1")
+rag.explain("What happened?", collections=["recording"])     # no hypotheses: the recording only
+```
+
+Every call returns an `ExplanationRecord` (question, answer, audience, interaction, turn, detail, hypotheses read with their states, exact context and prompt, generation settings, case decision) and, with `provenance_path`, appends it as a JSON line. At runtime the same options travel in `RetrieveDocuments.filters` under the reserved key `"_explain"` (`audience`, `interaction`, `session`, `detail`, `levels`, `graphs`), and `store_document` with `metadata.source = "case"` and a folder as `content` loads another case.
+
+Nothing in `explain` calls a judge model, reads the conclusion or reads any ground truth.
+
+### Running it from ROS: `params/params_verbalize.yaml`
+
+Prerequisites: Ollama running with the generator model (`ollama pull qwen3:8b`) and, to read an ontology, `pip install rdflib`.
+
+```bash
+# 1. (optional) the ontology as one text record per term
+python3 scripts/ontology_to_text.py my_ontology.ttl /abs/path/my_ontology_text/
+# 2. in examples/case_verbalisation.yaml add   directory: /abs/path/my_ontology_text   under the `ontology` source
+# 3. in params/params_verbalize.yaml set config_file (abs. path to that yaml) and case_directory (a case folder)
+ros2 launch graph_rag_ros default.launch.py params_file:=$(ros2 pkg prefix graph_rag_ros)/share/graph_rag_ros/params/params_verbalize.yaml
+# 4. ask (any field of the answer's setup can be overridden per call with the reserved "_explain" key)
+ros2 service call /retrieve_documents llm_interactions_msgs/srv/RetrieveDocuments \
+  "{query: 'Why did you lose the bottle?', refine_rag: true, filters: '{\"_explain\": {\"audience\": \"expert\", \"detail\": 2}}'}"
+# another case without restarting:
+ros2 service call /store_document llm_interactions_msgs/srv/StoreDocument \
+  "{document: {content: '/abs/path/data/case_2', metadata: {source: 'case'}}}"
+```
+
+`_explain` accepts `audience`, `interaction`, `session`, `detail`, `levels`, `evidence` (`all` | `retrieve`) and `graphs` (true/false). The answer, the exact prompt and everything the model read go to `provenance_path`.
+
+What each parameter of `params_verbalize.yaml` means:
+
+| Parameter | Value in the file | Meaning |
+|---|---|---|
+| `top_k` | `8` | Maximum fragments of the **recording / ontology** that a query keeps. The retriever (Chroma k=3 + BM25 k=4) returns at most 7, so `top_k` only trims; raising it above 7 does nothing. It never affects the hypotheses (always all). Ignored for the recording when `evidence_mode: all` |
+| `chroma_directory` | `./chroma_db_case` | Where the vector index is stored. Use one directory per case: `load_case` replaces the case's collections |
+| `refinement_model` | `qwen3:8b` | Ollama model that writes the explanation (the generator) |
+| `config_file` | `""` (**set it**) | Path to the sources/states config, normally `examples/case_verbalisation.yaml`: which sources exist (recording, ontology, hypotheses), their role, and how each hypothesis state is shown and classed N1–N3 |
+| `rosout_source` | `""` | Source fed by `/rosout`. Empty = the node does not subscribe; the input is the recorded case |
+| `explanation_mode` | `verbalize` | `verbalize` explains a diagnosed case (this section). `explain` / `diagnosis` are the log-based modes |
+| `query_collections` | `["recording","hypotheses"]` | Sources a query reads. Add `"ontology"` to use the vocabulary; leave out `"hypotheses"` for a recording-only baseline |
+| `graphdb.enabled` | `false` | GraphDB reasoning layer; not used for verbalisation |
+| `case_directory` | `""` (**set it**) | Case folder loaded at startup (`hypotheses_detail_{1,2,3}.json`, `conclusion.json`, `evidence/recording.txt`; Spanish names also accepted). Empty = load later with `store_document` and `source: case` |
+| `case_window_s` | `2.0` | The recording is indexed in windows of this many seconds (a window is the unit retrieved when `evidence_mode: retrieve`) |
+| `audience` | `user` | `user`: plain words, first person, short, no identifiers or numbers. `expert`: identifiers, checks and figures, longer |
+| `interaction` | `single` | `single`: one complete answer per question. `follow_up`: answers only what is asked, given the earlier turns of the `session` passed in `_explain` |
+| `hypothesis_levels` | `[""]` | `[""]` / `[]` = **all** the hypotheses (the default). An ablation filter by class: `["N1","N3"]` (N1 discarded by the data, N2 open, N3 accepted, N4 most probable by probability) |
+| `hypothesis_detail` | `3` | How much of each hypothesis is read: `1` its state · `2` + the check that decided it (and its probability) · `3` + the parameters of the simulated cause |
+| `use_hypothesis_graphs` | `false` | `false`: each hypothesis as text. `true`: text + the graph of that hypothesis (only if the hypothesis carries one) |
+| `evidence_mode` | `all` | `all`: the **whole recording** goes in the prompt. `retrieve`: only the `top_k` windows most similar to the question (2–4 windows in practice) |
+| `temperature` | `0.0` | Generation temperature; `0` makes the answer repeatable |
+| `num_ctx` | `32768` | Context window given to Ollama. **The whole prompt must fit**: with `evidence_mode: all` the prompt measured 13.8–15.7k tokens on four example cases (expert, detail 3, graphs on), so 16384 is too small and Ollama would silently drop the start of the prompt (the instructions). With `retrieve`, 16384 is enough. Costs VRAM |
+| `seed` | `0` | Fixed seed (`-1` = none) |
+| `provenance_path` | `./explanations.jsonl` | One JSON line per answer: question, answer, exact prompt, context, hypotheses read with their states, generation settings. `""` = do not record |
+
+Not in `params_verbalize.yaml` but declared by the node: `case_evidence_source` (name of the source that receives the recording; default the first evidence source) and `system_description` (a sentence the prompt uses to say what the robot is).
+
+### Ontology as a reference source
+
+`scripts/ontology_to_text.py` turns an ontology (Turtle, RDF/XML...) into one text record per term (`Name (label) [kind]: comment. Subclass of ... Domain: ... Range: ...`), so the `reference` source retrieves only the few terms that match the question:
+
+```bash
+python3 scripts/ontology_to_text.py my_ontology.ttl my_ontology_text/     # needs rdflib
 ```
 
 ## Configuration File

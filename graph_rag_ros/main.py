@@ -23,7 +23,7 @@ logs, reference databases, verified hypotheses...), not a fixed ROS schema.
 
 import json
 import threading
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import rclpy
 from rcl_interfaces.msg import Log
@@ -113,6 +113,24 @@ class RAGService(Node):
         self.declare_parameter('query_hypothesis_states', [''])
         self.declare_parameter('use_hypothesis_graphs', False)
 
+        # Verbalising a case (explanation_mode = 'verbalize'): what the generator
+        # reads (all the hypotheses; detail 1..3 of each; optionally restricted to levels N1..N4), for whom (audience,
+        # interaction) and how it is generated and recorded. A request can override
+        # audience / interaction / session / detail / levels with the reserved key
+        # "_explain" of RetrieveDocuments.filters.
+        self.declare_parameter('case_directory', '')
+        self.declare_parameter('case_evidence_source', '')
+        self.declare_parameter('case_window_s', 2.0)
+        self.declare_parameter('audience', 'user')
+        self.declare_parameter('interaction', 'single')
+        self.declare_parameter('hypothesis_levels', [''])
+        self.declare_parameter('hypothesis_detail', 3)
+        self.declare_parameter('evidence_mode', 'retrieve')
+        self.declare_parameter('temperature', 0.0)
+        self.declare_parameter('num_ctx', 16384)
+        self.declare_parameter('seed', 0)                # -1 = no fixed seed
+        self.declare_parameter('provenance_path', '')    # JSONL, one line per answer
+
         # GraphDB (reasoned SOMA/OCRA ontology) — optional layer.
         self.declare_parameter('graphdb.enabled', False)
         self.declare_parameter('graphdb.base_url', 'http://localhost:7200')
@@ -164,6 +182,7 @@ class RAGService(Node):
             hypothesis_states=cfg.get('hypothesis_states'),
             ontology=ontology,
             system_description=system_description,
+            audiences=cfg.get('audiences'),
         )
         sources = self.rag_server.sources
         self.get_logger().info(
@@ -209,6 +228,29 @@ class RAGService(Node):
                 self.get_logger().info(f'functions_filter: only indexing {self.functions_filter}')
             else:
                 self.get_logger().warning('functions_filter is empty; every /rosout log will be indexed.')
+
+        # Verbalisation settings (explanation_mode = 'verbalize').
+        self.verbalize_defaults: Dict[str, Any] = {
+            'audience': _str('audience'),
+            'interaction': _str('interaction'),
+            'levels': _strs('hypothesis_levels') or None,
+            'detail': self.get_parameter('hypothesis_detail').get_parameter_value().integer_value,
+            'evidence': _str('evidence_mode'),
+            'temperature': self.get_parameter('temperature').get_parameter_value().double_value,
+            'num_ctx': self.get_parameter('num_ctx').get_parameter_value().integer_value,
+            'provenance_path': _str('provenance_path') or None,
+        }
+        seed = self.get_parameter('seed').get_parameter_value().integer_value
+        self.verbalize_defaults['seed'] = None if seed < 0 else seed
+        self.case_window_s = self.get_parameter('case_window_s').get_parameter_value().double_value
+        if _str('case_directory'):
+            try:
+                with self._rag_lock:
+                    self.rag_server.load_case(
+                        _str('case_directory'), evidence_source=_str('case_evidence_source') or None,
+                        window_s=self.case_window_s)
+            except (OSError, ValueError) as e:
+                self.get_logger().error(f"Could not load case '{_str('case_directory')}': {e}")
 
         callback_group = ReentrantCallbackGroup()
 
@@ -292,6 +334,15 @@ class RAGService(Node):
         document = request.document
         md = document.metadata
         sources = self.rag_server.sources
+        if md.source == 'case':   # content = a case folder: replaces the loaded case
+            try:
+                with self._rag_lock:
+                    case = self.rag_server.load_case(
+                        document.content.strip(), window_s=self.case_window_s)
+                response.success, response.message = True, f"Case '{case.case_id}' loaded"
+            except (OSError, ValueError) as e:
+                response.success, response.message = False, f'Could not load the case: {e}'
+            return response
         cfg = sources.get(md.source)
         source_type = 'hypothesis'
         if cfg is None and md.source in HYPOTHESIS_SOURCE_TYPES:
@@ -348,6 +399,35 @@ class RAGService(Node):
             response.success, response.message = False, f'Error storing document: {e}'
         return response
 
+    @staticmethod
+    def _split_explain_options(request_filters: str) -> Tuple[Dict[str, Any], str]:
+        """Take the reserved ``"_explain"`` object out of the request filters.
+
+        Returns ``(options, remaining filters as JSON text)``. Options (all optional):
+        ``audience``, ``interaction``, ``session``, ``detail``, ``levels``, ``graphs``.
+        """
+        if not request_filters:
+            return {}, request_filters
+        try:
+            parsed = json.loads(request_filters)
+        except ValueError:
+            return {}, request_filters
+        if not isinstance(parsed, dict) or '_explain' not in parsed:
+            return {}, request_filters
+        opts = parsed.pop('_explain')
+        return (opts if isinstance(opts, dict) else {}), json.dumps(parsed)
+
+    def _verbalize(self, query: str, k: int, opts: Dict[str, Any]) -> str:
+        """Explain the loaded case (explanation_mode = 'verbalize'); return the answer."""
+        kw = dict(self.verbalize_defaults)
+        for key in ('audience', 'interaction', 'detail', 'levels', 'evidence'):
+            if key in opts:
+                kw[key] = opts[key]
+        record = self.rag_server.explain(
+            query, k=k, session=opts.get('session'), collections=self.query_collections,
+            use_hypothesis_graphs=bool(opts.get('graphs', self.use_hypothesis_graphs)), **kw)
+        return record.answer
+
     def _build_filters(self, request_filters: str) -> Optional[Dict[str, Dict[str, Any]]]:
         """Per-source metadata filters: the ``query_hypothesis_states`` default plus the
         request's JSON ``filters`` (``{"<source>": {"<key>": value | [values]}}``)."""
@@ -380,12 +460,22 @@ class RAGService(Node):
         query = request.query
         k = request.k if request.k > 0 else self.top_k
         refine_rag = request.refine_rag
-        filters = self._build_filters(request.filters)
+        explain_opts, remaining_filters = self._split_explain_options(request.filters)
+        filters = self._build_filters(remaining_filters)
 
         self.get_logger().info(f"Processing query pipeline ['{query}'] (LLM Refine: {refine_rag})")
 
         try:
-            if refine_rag:
+            if refine_rag and self.explanation_mode == 'verbalize':
+                # One call: select by level, render by detail, write for the audience and
+                # record the provenance. The lock covers the whole call (offline cases:
+                # nothing is being ingested while a case is explained).
+                with self._rag_lock:
+                    refined_response = self._verbalize(query, k, explain_opts)
+                response.status = 'success'
+                response.total_results = 1
+                response.results = [self._create_document_msg({'content': refined_response})]
+            elif refine_rag:
                 # 1. Fetch graph context: NetworkX structural rules (+ upstream trigger
                 #    chain), the selected sources and reasoned SOMA/OCRA facts when
                 #    GraphDB is active.

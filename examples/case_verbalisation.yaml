@@ -1,0 +1,37 @@
+# Verbalising a diagnosed episode: the robot lost something and
+# does not know why; the diagnosis left hypotheses, each with a state.
+# Use it with:  config_file: ".../examples/case_verbalisation.yaml"
+#               explanation_mode: "verbalize"   rosout_source: ""   (see params/params_verbalize.yaml)
+system_description: "a service robot that follows a person carrying a bottle on a tray"
+
+sources:
+  - name: recording          # what the robot recorded during the episode (evidence)
+    role: evidence
+    graph: none              # never ROS nodes: the recording must not touch the robot graph
+    title: "RECORDING OF THE ROBOT (the only evidence of the episode itself)"
+  - name: ontology           # optional: background vocabulary (a folder of text/JSON records, e.g. from scripts/ontology_to_text.py)
+    role: reference
+    graph: none
+    title: "ONTOLOGY (background vocabulary, not an observation of this episode)"
+  - name: hypotheses         # the causes considered, each with its state
+    role: hypothesis
+    title: "HYPOTHESES (already verified upstream; the state of each one is given)"
+
+ontology: none
+
+# `level` puts each state in a class of the cascade N1..N3 (N4, the most probable, is a selection by
+# probability, not a state). Order is irrelevant for verbalisation (supported first).
+hypothesis_states:
+  discarded_by_evidence:
+    {trust: refuted, level: 1, label: "DISCARDED by the recorded data"}
+  accepted_by_simulation:
+    {trust: supported, level: 3, label: "ACCEPTED by simulation"}
+  not_supported_by_simulation:
+    {trust: open, level: 2, label: "SIMULATED WITHOUT SUFFICIENT SUPPORT: neither accepted nor ruled out"}
+  open_not_simulable:
+    {trust: open, level: 2, label: "NOT RULED OUT BY THE RECORDED DATA, CANNOT BE SIMULATED: still open"}
+
+# Optional: override or add audiences (defaults: user, expert).
+# audiences:
+#   user:   {max_words: 90,  show_probability: false}
+#   expert: {max_words: 260, show_probability: true}
