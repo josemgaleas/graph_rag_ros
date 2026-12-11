@@ -44,7 +44,10 @@ from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 import networkx as nx
-from pyvis.network import Network
+try:                      # only needed to export the HTML graph
+    from pyvis.network import Network
+except ImportError:       # pragma: no cover
+    Network = None
 
 from langchain_chroma.vectorstores import Chroma
 from langchain_community.retrievers import BM25Retriever
@@ -59,8 +62,10 @@ from langchain_ollama import ChatOllama
 # (offline evaluation harness, scripts/).
 try:
     from .ontology import RobotOntology
+    from . import explanation as expl
 except ImportError:  # pragma: no cover
     from ontology import RobotOntology
+    import explanation as expl
 
 # Optional ontological reasoning layer (GraphDB + SOMA/OCRA pruned ontology).
 # Guarded so the node keeps working if GraphDB / its client is unavailable.
@@ -198,6 +203,11 @@ def normalize_hypothesis_states(states: Optional[Dict[str, Any]]) -> Dict[str, D
         if trust not in TRUST_LEVELS:
             raise ValueError(f"state '{name}': trust must be one of {TRUST_LEVELS}, got {trust!r}")
         out[str(name)] = {"trust": trust, "label": str(spec.get("label") or str(name).upper())}
+        level = spec.get("level")
+        if level is not None:   # optional: N1..N3 of the verbalisation ladder
+            if level not in (1, 2, 3):
+                raise ValueError(f"state '{name}': level must be 1, 2 or 3, got {level!r}")
+            out[str(name)]["level"] = int(level)
     if not out:
         raise ValueError("the hypothesis state vocabulary cannot be empty")
     return out
@@ -353,6 +363,7 @@ class RAGServer:
         hypothesis_states: Optional[Dict[str, Any]] = None,
         ontology: Any = None,
         system_description: str = DEFAULT_SYSTEM_DESCRIPTION,
+        audiences: Optional[Dict[str, Any]] = None,
     ) -> None:
         """Initialize embeddings, sources, vector space and the knowledge graph.
 
@@ -389,10 +400,20 @@ class RAGServer:
         system_description : str
             What the explaining LLM is told it is explaining (used in the ``explain``
             prompt), e.g. ``"a service robot that interacts with elderly people"``.
+        audiences : Optional[Dict[str, Any]]
+            Overrides of the ``user`` / ``expert`` profiles (or new ones):
+            ``{name: {instruction, max_words, show_probability}}``.
         """
         self.logger = logger or logging.getLogger(__name__)
         self.refinement_model = refinement_model_name
         self.system_description = system_description
+        # Verbalisation of a case (see explanation.py): audiences, the loaded case and
+        # the open conversations.
+        self.audiences = expl.audience_profiles(audiences)
+        self.case: Optional[expl.Case] = None
+        self.sessions: Dict[str, expl.ExplanationSession] = {}
+        self._case_sources: Tuple[Optional[str], Optional[str]] = (None, None)
+        self._window_s = 2.0
         self.hypothesis_states = normalize_hypothesis_states(hypothesis_states)
 
         # Static ontology seeding the structural graph.
@@ -1197,7 +1218,7 @@ class RAGServer:
     def _plain_context(self, name: str, query: str, k: int, where: Optional[Dict[str, Any]]) -> str:
         """Records of a source without graph: the text plus its descriptive metadata."""
         raw = json.loads(self.retrieve_documents(query, k=k, collection=name, where=where))
-        hidden = {"record_id", "graph_node_id"}
+        hidden = {"record_id", "graph_node_id", "case_id", "window"}
         stories = []
         for r in raw.get("results", []):
             story = f"- {r['content']}\n"
@@ -1349,6 +1370,206 @@ class RAGServer:
         )
 
     # ------------------------------------------------------------------ #
+    # Verbalising a case: levels, detail, audience, interaction, provenance
+    # ------------------------------------------------------------------ #
+    def load_case(self, directory: str, evidence_source: Optional[str] = None,
+                  hypothesis_source: Optional[str] = None, window_s: float = 2.0,
+                  case_id: Optional[str] = None, layout: Any = None) -> "expl.Case":
+        """Load one case folder, replacing the previous case.
+
+        ``layout`` names the files of the folder (see :class:`explanation.CaseLayout`);
+        by default ``hypotheses_detail_N.json``, ``conclusion.json`` and
+        ``evidence/recording.txt`` (the Spanish names are also accepted).
+
+        The hypotheses (richest detail file) go to the hypothesis source and the
+        recording, split in ``window_s``-second windows, to an evidence source. The
+        conclusion is kept apart in ``self.case.conclusion``: it is for scoring and is
+        never given to the generator. Evidence goes only to a source with
+        ``graph: none`` (or the one named) so it cannot pollute the ROS graph.
+        """
+        case = expl.load_case(directory, self.hypothesis_states, case_id, layout)
+        hyp_src = hypothesis_source or (self._hypothesis_sources() or [None])[0]
+        if hyp_src is None:
+            raise ValueError("no hypothesis source configured")
+        ev_src = evidence_source or next(
+            (n for n, c in self.sources.items()
+             if c.role == ROLE_EVIDENCE and c.graph == GRAPH_NONE), None)
+        if case.evidence_text and ev_src is None:
+            self._log_warning("The case has a recording but no evidence source with "
+                              "graph: none exists; the recording is not indexed.")
+        self.unload_case()
+        for h in case.hypotheses:
+            stored = self.store_hypothesis(
+                h.text, hypothesis_id=h.id, source_type=h.type, graph=h.graph,
+                state=h.state, check=h.check_at(3), probability=h.probability, source=hyp_src)
+            if stored is None:
+                raise ValueError(f"hypothesis {h.id} of '{directory}' was rejected "
+                                 "(see the log)")
+        if case.evidence_text and ev_src is not None:
+            for i, (label, text) in enumerate(expl.recording_windows(case.evidence_text, window_s)):
+                self.store_record(ev_src, text, {"case_id": case.case_id, "window": label},
+                                  record_id=f"{case.case_id}::rec{i}")
+        self.case = case
+        self._case_sources = (hyp_src, ev_src)
+        self._window_s = window_s
+        self._log_info(f"Case '{case.case_id}' loaded: {len(case.hypotheses)} hypotheses"
+                       f"{', recording' if case.evidence_text and ev_src else ''}.")
+        return case
+
+    def unload_case(self) -> None:
+        """Remove the loaded case (hypotheses, graphs, recording) from every index.
+
+        Hypothesis ids repeat from case to case, so two cases must never coexist.
+        """
+        if self.case is None:
+            return
+        hyp_src, ev_src = self._case_sources
+        for h in self.case.hypotheses:
+            if hyp_src in self.indexes:
+                self.indexes[hyp_src].remove_where("hypothesis_id", h.id)
+            self.hypotheses.pop(h.id, None)
+            self.hypothesis_graphs.pop(h.id, None)
+            self._delete_persisted_hypothesis_graph(h.id)
+            if self.graph_rag.has_node(f"Hypothesis::{h.id}"):
+                self.graph_rag.remove_node(f"Hypothesis::{h.id}")
+        if ev_src in self.indexes:
+            self.indexes[ev_src].remove_where("case_id", self.case.case_id)
+        self.case = None
+
+    def session(self, session_id: str) -> "expl.ExplanationSession":
+        """The conversation ``session_id`` (created on first use)."""
+        return self.sessions.setdefault(session_id, expl.ExplanationSession(session_id))
+
+    def _evidence_context(self, question: str, k: int, names: List[str], mode: str) -> str:
+        """Evidence / reference sections of the verbalisation context, each headed."""
+        sections = []
+        for n in names:
+            cfg = self.sources[n]
+            if (mode == "all" and self.case is not None and self.case.evidence_text
+                    and n == self._case_sources[1]):
+                ctx = "\n".join(f"- {t}" for _, t in expl.recording_windows(
+                    self.case.evidence_text, self._window_s))
+            else:
+                ctx = self._source_context(n, question, k, closure=False,
+                                           include_ancestors=False, ancestor_depth=None,
+                                           use_hyp_graphs=False, where=None)
+            sections.append(f"=== {cfg.title} ===\n{ctx or '(none retrieved)'}")
+        return "\n\n".join(sections)
+
+    def explain(self, question: str, audience: str = "user", interaction: str = "single",
+                session: Optional[str] = None, detail: int = 3, levels: Any = None,
+                collections: Optional[List[str]] = None,
+                use_hypothesis_graphs: bool = False,
+                k: int = 8, evidence: str = "retrieve",
+                generate: Optional["expl.Generator"] = None, temperature: float = 0.0,
+                num_ctx: int = 16384, seed: Optional[int] = 0,
+                num_predict: Optional[int] = None,
+                provenance_path: Optional[str] = None,
+                tags: Optional[Dict[str, Any]] = None) -> "expl.ExplanationRecord":
+        """Explain the loaded case to ``audience``; return the answer and its provenance.
+
+        Parameters
+        ----------
+        audience : str
+            ``"user"`` or ``"expert"`` (or a profile given in ``audiences``): same
+            content, different wording, length and use of numbers.
+        interaction : str
+            ``"single"`` (one complete answer) or ``"follow_up"`` (a conversation:
+            pass the same ``session`` id each turn; earlier turns go in the prompt).
+        detail : int
+            Detail of each hypothesis: 1 state, 2 + deciding check, 3 + parameters.
+        levels : Any
+            Restricts the hypotheses read, for ablations: ``[1, 3]`` / ``"N1,N3"`` (N1
+            discarded, N2 open, N3 accepted, N4 the most probable). ``None`` (the
+            default) = every hypothesis. To leave
+            the hypotheses out (recording only) pass ``collections``
+            without the hypothesis source.
+        collections : Optional[List[str]]
+            Sources to read (default: all). Evidence/reference sources are retrieved
+            by similarity; the hypothesis source is rendered whole (see ``levels``)
+            so that no hypothesis is lost to the retrieval ``k``.
+        evidence : str
+            ``"retrieve"`` (top-``k`` windows of the recording by similarity) or
+            ``"all"`` (the whole recording, in order; mind ``num_ctx``).
+        generate : Optional[Callable[[str], str]]
+            Replaces the Ollama call (tests, other generators).
+        temperature, num_ctx, seed, num_predict
+            Generation settings, fixed so runs are comparable.
+        provenance_path : Optional[str]
+            JSONL file to which the record is appended.
+        tags : Optional[Dict[str, Any]]
+            Free labels stored in the record (e.g. a run key).
+        """
+        if self.case is None:
+            raise ValueError("no case loaded: call load_case() first")
+        profile = self.audiences.get(audience)
+        if profile is None:
+            raise ValueError(f"unknown audience '{audience}'; known: {list(self.audiences)}")
+        if evidence not in ("retrieve", "all"):
+            raise ValueError("evidence must be 'retrieve' or 'all'")
+        names = [c for c in (collections or list(self.sources)) if c in self.sources]
+        hyp_names = [n for n in names if self.sources[n].role == ROLE_HYPOTHESIS]
+        # Sources with nothing indexed are skipped (an optional reference source).
+        other = [n for n in names if self.sources[n].role != ROLE_HYPOTHESIS
+                 and self.indexes[n].documents]
+        wanted = expl.parse_levels(levels)
+
+        parts: List[str] = []
+        if other:
+            parts.append(self._evidence_context(question, k, other, evidence))
+        selected: List[expl.CaseHypothesis] = []
+        if hyp_names:
+            selected = expl.select_hypotheses(self.case, wanted)
+            body = expl.render_hypotheses(
+                self.case, selected, detail=detail, levels=wanted,
+                show_probability=profile.show_probability,
+                use_graphs=use_hypothesis_graphs)
+            parts.append(f"=== {self.sources[hyp_names[0]].title} ===\n"
+                         f"{body or '(none at the selected levels)'}")
+        context = "\n\n".join(parts)
+
+        sess = self.session(session) if (interaction == "follow_up" and session) else None
+        if interaction == "follow_up" and session is None:
+            raise ValueError("interaction='follow_up' needs a session id")
+        turn = (len(sess.turns) + 1) if sess else 1
+        shown_probability = (profile.show_probability and detail >= 2
+                             and any(h.probability is not None for h in selected))
+        prompt = expl.build_prompt(
+            context=context, question=question, system_description=self.system_description,
+            audience=profile, interaction=interaction,
+            history=sess.history_text() if sess else "",
+            rules=expl.state_rules(self.hypothesis_states, [h.state for h in selected]),
+            probabilities_shown=shown_probability, has_hypotheses=bool(selected), turn=turn)
+
+        if generate is None:
+            kwargs: Dict[str, Any] = {"temperature": temperature, "num_ctx": num_ctx}
+            if seed is not None:
+                kwargs["seed"] = seed
+            if num_predict:          # a cap on tokens (thinking included): stops a runaway loop
+                kwargs["num_predict"] = num_predict
+            model = ChatOllama(model=self.refinement_model, **kwargs)
+            answer = expl.clean_answer(model.invoke(prompt).content)
+        else:
+            answer = expl.clean_answer(generate(prompt))
+        if sess is not None:
+            sess.add(question, answer)
+
+        record = expl.ExplanationRecord(
+            case_id=self.case.case_id, question=question, answer=answer, audience=audience,
+            interaction=interaction, turn=turn, session_id=session, detail=detail,
+            levels=list(wanted), collections=names, use_hypothesis_graphs=use_hypothesis_graphs,
+            hypothesis_ids=[h.id for h in selected],
+            hypothesis_states={h.id: h.state for h in selected}, context=context,
+            prompt=prompt, model=self.refinement_model if generate is None else "custom",
+            generation={"temperature": temperature, "num_ctx": num_ctx, "seed": seed,
+                        "num_predict": num_predict,
+                        "evidence": evidence, "k": k, "max_words": profile.max_words},
+            case_decision=self.case.decision, tags=dict(tags or {}))
+        if provenance_path:
+            expl.append_jsonl(provenance_path, record)
+        return record
+
+    # ------------------------------------------------------------------ #
     # LLM refinement
     # ------------------------------------------------------------------ #
     def _state_rules(self) -> str:
@@ -1458,6 +1679,10 @@ class RAGServer:
             Output file location.
         """
         try:
+            if Network is None:
+                self._log_warning("pyvis is not installed; the HTML graph was not exported "
+                                  "(pip install pyvis).")
+                return
             net = Network(directed=True, height="750px", width="100%", bgcolor="#222222", font_color="white")
             net.barnes_hut(gravity=-1500, central_gravity=0.3, spring_length=120)
 
